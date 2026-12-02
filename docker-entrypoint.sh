@@ -12,4 +12,12 @@ sed -ri "s/<VirtualHost \*:80>/<VirtualHost *:${port}>/" /etc/apache2/sites-avai
 php artisan migrate --force
 php artisan db:seed --force
 
+if [ "${COPY_PG_TO_AIVEN:-}" = "1" ]; then
+    if php artisan db:copy-pg-to-aiven; then
+        echo "One-time Aiven data copy succeeded."
+    else
+        echo "Aiven data copy failed; PostgreSQL remains active." >&2
+    fi
+fi
+
 exec apache2-foreground
