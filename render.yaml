@@ -19,6 +19,10 @@ services:
         generateValue: true
       - key: DB_CONNECTION
         value: pgsql
+      - key: AIVEN_DB_URL
+        sync: false
+      - key: AIVEN_DB_SSL_CA
+        value: /etc/ssl/certs/aiven-ca.pem
       - key: DB_URL
         fromDatabase:
           name: loja-jogos-db
