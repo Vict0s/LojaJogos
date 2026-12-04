@@ -8,6 +8,8 @@ use App\Models\Game;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use Illuminate\View\View;
 
@@ -106,6 +108,36 @@ class GameController extends Controller
 
     private function storeImage(UploadedFile $file): string
     {
+        if ($this->cloudinaryIsConfigured()) {
+            $timestamp = time();
+            $publicId = (string) Str::uuid();
+            $parameters = [
+                'folder' => 'loja-jogos',
+                'public_id' => $publicId,
+                'timestamp' => $timestamp,
+            ];
+            $signature = $this->cloudinarySignature($parameters);
+            $cloudName = config('services.cloudinary.cloud_name');
+
+            $response = Http::asMultipart()
+                ->timeout(30)
+                ->attach('file', fopen($file->getRealPath(), 'r'), $file->getClientOriginalName())
+                ->post("https://api.cloudinary.com/v1_1/{$cloudName}/image/upload", [
+                    ...$parameters,
+                    'api_key' => config('services.cloudinary.api_key'),
+                    'signature' => $signature,
+                ]);
+
+            $response->throw();
+            $secureUrl = $response->json('secure_url');
+            if (!is_string($secureUrl) || $secureUrl === '') {
+                throw new \RuntimeException('O Cloudinary não devolveu o endereço da capa.');
+            }
+
+            return $secureUrl;
+        }
+
+        // Desenvolvimento local continua a funcionar sem credenciais Cloudinary.
         $directory = public_path('images/uploads');
         if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
             throw new \RuntimeException('Não foi possível criar a pasta das imagens.');
@@ -118,6 +150,31 @@ class GameController extends Controller
     private function deleteUploadedImage(?string $imageUrl): void
     {
         if (!$imageUrl) return;
+
+        if ($this->cloudinaryIsConfigured() && $this->cloudinaryPublicId($imageUrl)) {
+            $publicId = $this->cloudinaryPublicId($imageUrl);
+            $parameters = ['public_id' => $publicId, 'timestamp' => time()];
+
+            try {
+                Http::asForm()->timeout(15)->post(
+                    'https://api.cloudinary.com/v1_1/'.config('services.cloudinary.cloud_name').'/image/destroy',
+                    [
+                        ...$parameters,
+                        'api_key' => config('services.cloudinary.api_key'),
+                        'signature' => $this->cloudinarySignature($parameters),
+                    ]
+                )->throw();
+            } catch (\Throwable $exception) {
+                // Image cleanup must not prevent a game from being updated or deleted.
+                Log::warning('Não foi possível remover a capa do Cloudinary.', [
+                    'public_id' => $publicId,
+                    'message' => $exception->getMessage(),
+                ]);
+            }
+
+            return;
+        }
+
         $path = parse_url($imageUrl, PHP_URL_PATH);
         if (!is_string($path) || !str_starts_with($path, '/images/uploads/')) return;
         $filename = basename($path);
@@ -125,5 +182,43 @@ class GameController extends Controller
             $file = public_path('images/uploads/'.$filename);
             if (is_file($file)) unlink($file);
         }
+    }
+
+    private function cloudinaryIsConfigured(): bool
+    {
+        return filled(config('services.cloudinary.cloud_name'))
+            && filled(config('services.cloudinary.api_key'))
+            && filled(config('services.cloudinary.api_secret'));
+    }
+
+    private function cloudinarySignature(array $parameters): string
+    {
+        ksort($parameters);
+        $signatureBase = collect($parameters)
+            ->map(fn ($value, $key) => $key.'='.$value)
+            ->implode('&');
+
+        return sha1($signatureBase.config('services.cloudinary.api_secret'));
+    }
+
+    private function cloudinaryPublicId(string $imageUrl): ?string
+    {
+        $cloudName = config('services.cloudinary.cloud_name');
+        $path = parse_url($imageUrl, PHP_URL_PATH);
+        $host = parse_url($imageUrl, PHP_URL_HOST);
+        $prefix = '/'.$cloudName.'/image/upload/';
+
+        if (!is_string($host) || $host !== 'res.cloudinary.com' || !is_string($path) || !str_contains($path, $prefix)) {
+            return null;
+        }
+
+        $assetPath = substr($path, strpos($path, $prefix) + strlen($prefix));
+        $segments = explode('/', $assetPath);
+        if (isset($segments[0]) && preg_match('/^v\d+$/', $segments[0])) {
+            array_shift($segments);
+        }
+
+        $publicId = implode('/', $segments);
+        return $publicId !== '' ? preg_replace('/\.[^.]+$/', '', $publicId) : null;
     }
 }
